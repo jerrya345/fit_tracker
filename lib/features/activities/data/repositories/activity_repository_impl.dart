@@ -20,17 +20,20 @@ class ActivityRepositoryImpl implements ActivityRepository {
       var query = SupabaseHelper.client
           .from('activities')
           .select()
-          .eq('user_id', userId)
-          .order('activity_date', ascending: false);
+          .eq('user_id', userId);
+      
+      // Solo filtrar por deleted si la columna existe (después de migración)
+      // Por ahora comentamos esto para que funcione sin la migración
+      // .eq('deleted', false);
 
       if (startDate != null) {
-        query = query.gte('activity_date', startDate.toIso8601String());
+        query = query.filter('activity_date', 'gte', startDate.toIso8601String());
       }
       if (endDate != null) {
-        query = query.lte('activity_date', endDate.toIso8601String());
+        query = query.filter('activity_date', 'lte', endDate.toIso8601String());
       }
 
-      final response = await query;
+      final response = await query.order('activity_date', ascending: false);
       final activities = (response as List)
           .map((json) => ActivityModel.fromJson(json))
           .toList();
@@ -43,33 +46,57 @@ class ActivityRepositoryImpl implements ActivityRepository {
 
   @override
   Future<Either<Failure, Activity>> createActivity(Activity activity) async {
+    final userId = SupabaseHelper.currentUser?.id;
+    if (userId == null) {
+      return const Left(AuthFailure('Usuario no autenticado'));
+    }
+
+    // Usar función RPC exclusivamente para evitar problemas de ON CONFLICT
     try {
-      final userId = SupabaseHelper.currentUser?.id;
-      if (userId == null) {
-        return const Left(AuthFailure('Usuario no autenticado'));
+      final rpcParams = <String, dynamic>{
+        'p_user_id': userId,
+        'p_activity_type': activity.activityType,
+        'p_duration_minutes': activity.durationMinutes,
+        'p_calories_burned': activity.caloriesBurned,
+        'p_activity_date': activity.activityDate.toIso8601String(),
+      };
+      
+      // Solo incluir campos opcionales si tienen valor
+      if (activity.distanceKm != null && activity.distanceKm! > 0) {
+        rpcParams['p_distance_km'] = activity.distanceKm;
+      }
+      if (activity.notes != null && activity.notes!.trim().isNotEmpty) {
+        rpcParams['p_notes'] = activity.notes!.trim();
       }
 
-      final activityModel = ActivityModel(
-        id: activity.id,
-        userId: userId,
-        activityType: activity.activityType,
-        durationMinutes: activity.durationMinutes,
-        distanceKm: activity.distanceKm,
-        caloriesBurned: activity.caloriesBurned,
-        activityDate: activity.activityDate,
-        notes: activity.notes,
-        createdAt: activity.createdAt,
-      );
-
+      print('🔵 Llamando función RPC create_activity con: $rpcParams');
+      
       final response = await SupabaseHelper.client
-          .from('activities')
-          .insert(activityModel.toJson())
-          .select()
-          .single();
+          .rpc('create_activity', params: rpcParams);
 
-      return Right(ActivityModel.fromJson(response));
+      print('✅ Función RPC ejecutada exitosamente. Respuesta: $response');
+      
+      // La función RPC devuelve un JSON directamente
+      if (response is Map<String, dynamic>) {
+        return Right(ActivityModel.fromJson(response));
+      } else {
+        // Si viene como lista, tomar el primer elemento
+        final data = (response as List).first as Map<String, dynamic>;
+        return Right(ActivityModel.fromJson(data));
+      }
     } catch (e) {
-      return Left(ServerFailure(e.toString()));
+      print('❌ Error al crear actividad: $e');
+      final errorMessage = e.toString();
+      
+      // Si el error es que la función no existe, dar instrucciones claras
+      if (errorMessage.contains('function') && errorMessage.contains('does not exist')) {
+        return Left(ServerFailure(
+          'La función create_activity no existe en Supabase. '
+          'Por favor ejecuta el script create_activity_function.sql en el SQL Editor de Supabase.'
+        ));
+      }
+      
+      return Left(ServerFailure('Error al crear actividad: $errorMessage'));
     }
   }
 
@@ -109,15 +136,54 @@ class ActivityRepositoryImpl implements ActivityRepository {
 
   @override
   Future<Either<Failure, void>> deleteActivity(String activityId) async {
+    // Marcar como eliminado en lugar de borrar físicamente
+    return await archiveActivity(activityId).then((result) => result.fold(
+      (failure) => Left(failure),
+      (_) => const Right(null),
+    ));
+  }
+
+  @override
+  Future<Either<Failure, Activity>> archiveActivity(String activityId) async {
     try {
       final userId = SupabaseHelper.currentUser?.id;
       if (userId == null) {
         return const Left(AuthFailure('Usuario no autenticado'));
       }
 
+      final now = DateTime.now();
+      final response = await SupabaseHelper.client
+          .from('activities')
+          .update({
+            'archived': true,
+            'updated_at': now.toIso8601String(),
+          })
+          .eq('id', activityId)
+          .eq('user_id', userId)
+          .select()
+          .single();
+
+      return Right(ActivityModel.fromJson(response));
+    } catch (e) {
+      return Left(ServerFailure(e.toString()));
+    }
+  }
+
+  @override
+  Future<Either<Failure, void>> permanentDeleteActivity(String activityId) async {
+    try {
+      final userId = SupabaseHelper.currentUser?.id;
+      if (userId == null) {
+        return const Left(AuthFailure('Usuario no autenticado'));
+      }
+
+      final now = DateTime.now();
       await SupabaseHelper.client
           .from('activities')
-          .delete()
+          .update({
+            'deleted': true,
+            'updated_at': now.toIso8601String(),
+          })
           .eq('id', activityId)
           .eq('user_id', userId);
 
